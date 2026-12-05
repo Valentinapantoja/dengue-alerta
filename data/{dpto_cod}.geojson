@@ -1,0 +1,206 @@
+// Escala de colores (INS) y altura en metros para el relieve 3D
+const CONFIG_RIESGO = {
+  bajo:     { color: '#2ecc71', altura: 15000 },
+  medio:    { color: '#f1c40f', altura: 35000 },
+  alto:     { color: '#e67e22', altura: 65000 },
+  muy_alto: { color: '#e74c3c', altura: 100000 }
+};
+
+let predicciones = {};
+let dptoHoverId = null;
+let mpioHoverId = null;
+
+// 1. Inicializar mapa 3D con fondo de relieve sombreado (gratis, sin API key)
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: {
+      relieve: {
+        type: 'raster',
+        tiles: [
+          'https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}'
+        ],
+        tileSize: 256,
+        attribution: 'Esri World Shaded Relief'
+      }
+    },
+    layers: [{ id: 'capa-relieve', type: 'raster', source: 'relieve' }]
+  },
+  center: [-74.3, 4.57], // Centro de Colombia (longitud, latitud)
+  zoom: 5.2,
+  pitch: 42,             // Inclinación inicial para efecto 3D
+  bearing: -8            // Rotación sutil
+});
+
+map.addControl(new maplibregl.NavigationControl());
+
+// Calcula los bordes de un polígono para hacer el zoom cinemático
+function obtenerLimites(geometry) {
+  const bounds = new maplibregl.LngLatBounds();
+  const extender = (coords) => {
+    if (typeof coords[0] === 'number') bounds.extend(coords);
+    else coords.forEach(extender);
+  };
+  extender(geometry.coordinates);
+  return bounds;
+}
+
+// 2. Cargar datos cuando el mapa esté listo
+map.on('load', async () => {
+  const [resPred, resDptos] = await Promise.all([
+    fetch('data/predicciones.json'),
+    fetch('data/departamentos.geojson')
+  ]);
+
+  predicciones = await resPred.json();
+  const dptosGeo = await resDptos.json();
+
+  // Inyectar color y altura 3D a cada departamento
+  dptosGeo.features.forEach((f) => {
+    const cod = String(f.properties.dpto_cod).padStart(2, '0');
+    const info = predicciones.departamentos?.[cod] || { nivel: 'bajo' };
+    const estilo = CONFIG_RIESGO[info.nivel] || CONFIG_RIESGO.bajo;
+    f.properties.dpto_cod = cod;
+    f.properties.color = estilo.color;
+    f.properties.altura = estilo.altura;
+  });
+
+  map.addSource('departamentos', {
+    type: 'geojson',
+    data: dptosGeo,
+    promoteId: 'dpto_cod'
+  });
+
+  // Capa 3D de departamentos en relieve
+  map.addLayer({
+    id: 'dptos-3d',
+    type: 'fill-extrusion',
+    source: 'departamentos',
+    paint: {
+      'fill-extrusion-color': ['get', 'color'],
+      'fill-extrusion-height': [
+        'case',
+        ['boolean', ['feature-state', 'hover'], false],
+        ['+', ['get', 'altura'], 25000], // Se eleva al pasar el mouse
+        ['get', 'altura']
+      ],
+      'fill-extrusion-base': 0,
+      'fill-extrusion-opacity': 0.85
+    }
+  });
+
+  // Efecto hover en departamentos
+  map.on('mousemove', 'dptos-3d', (e) => {
+    map.getCanvas().style.cursor = 'pointer';
+    if (dptoHoverId) {
+      map.setFeatureState({ source: 'departamentos', id: dptoHoverId }, { hover: false });
+    }
+    dptoHoverId = e.features[0].id;
+    map.setFeatureState({ source: 'departamentos', id: dptoHoverId }, { hover: true });
+  });
+
+  map.on('mouseleave', 'dptos-3d', () => {
+    map.getCanvas().style.cursor = '';
+    if (dptoHoverId) {
+      map.setFeatureState({ source: 'departamentos', id: dptoHoverId }, { hover: false });
+    }
+    dptoHoverId = null;
+  });
+
+  // 3. Clic en un departamento: zoom 3D + carga de municipios
+  map.on('click', 'dptos-3d', async (e) => {
+    const feature = e.features[0];
+    const codDpto = feature.properties.dpto_cod;
+
+    // Vuelo 3D inclinado hacia el departamento
+    map.fitBounds(obtenerLimites(feature.geometry), {
+      padding: 60,
+      pitch: 55,
+      bearing: 15,
+      duration: 1800
+    });
+
+    // Atenuar departamentos de fondo para que resalten los municipios
+    map.setPaintProperty('dptos-3d', 'fill-extrusion-opacity', 0.2);
+    map.setPaintProperty('dptos-3d', 'fill-extrusion-height', 2000);
+
+    await cargarMunicipios(codDpto);
+  });
+});
+
+// 4. Cargar y levantar en 3D los municipios del departamento elegido
+async function cargarMunicipios(codDpto) {
+  const res = await fetch(`data/municipios/${codDpto}.geojson`);
+  const mpiosGeo = await res.json();
+
+  mpiosGeo.features.forEach((f) => {
+    const cod = String(f.properties.mpio_cod).padStart(5, '0');
+    const info = predicciones.municipios?.[cod] || { nivel: 'bajo', casos_esperados: 0 };
+    const estilo = CONFIG_RIESGO[info.nivel] || CONFIG_RIESGO.bajo;
+    f.properties.mpio_cod = cod;
+    f.properties.color = estilo.color;
+    // Altura proporcional para escala municipal
+    f.properties.altura = estilo.altura * 0.25;
+    f.properties.nivel = info.nivel;
+    f.properties.casos = info.casos_esperados;
+  });
+
+  if (map.getSource('municipios')) {
+    map.getSource('municipios').setData(mpiosGeo);
+  } else {
+    map.addSource('municipios', {
+      type: 'geojson',
+      data: mpiosGeo,
+      promoteId: 'mpio_cod'
+    });
+
+    map.addLayer({
+      id: 'mpios-3d',
+      type: 'fill-extrusion',
+      source: 'municipios',
+      paint: {
+        'fill-extrusion-color': ['get', 'color'],
+        'fill-extrusion-height': [
+          'case',
+          ['boolean', ['feature-state', 'hover'], false],
+          ['+', ['get', 'altura'], 6000],
+          ['get', 'altura']
+        ],
+        'fill-extrusion-opacity': 0.9
+      }
+    });
+
+    // Zoom final al hacer clic en un municipio + aviso al panel de Valentina
+    map.on('click', 'mpios-3d', (e) => {
+      const f = e.features[0];
+      map.fitBounds(obtenerLimites(f.geometry), {
+        padding: 80,
+        pitch: 60,
+        bearing: -20,
+        duration: 1500
+      });
+
+      // Si Valentina expone una función para actualizar el panel lateral, la llamamos aquí
+      if (typeof window.mostrarPanelMunicipio === 'function') {
+        window.mostrarPanelMunicipio(f.properties);
+      }
+    });
+  }
+}
+
+// Función para el botón "Volver a Colombia" (la puede llamar Valentina desde su interfaz)
+window.volverAColombia = function () {
+  if (map.getLayer('mpios-3d')) map.removeLayer('mpios-3d');
+  if (map.getSource('municipios')) map.removeSource('municipios');
+
+  map.setPaintProperty('dptos-3d', 'fill-extrusion-opacity', 0.85);
+  map.setPaintProperty('dptos-3d', 'fill-extrusion-height', [
+    'case',
+    ['boolean', ['feature-state', 'hover'], false],
+    ['+', ['get', 'altura'], 25000],
+    ['get', 'altura']
+  ]);
+
+  map.flyTo({ center: [-74.3, 4.57], zoom: 5.2, pitch: 42, bearing: -8, duration: 1500 });
+};
